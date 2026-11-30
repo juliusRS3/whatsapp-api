@@ -9,9 +9,11 @@ import { createWwebjsClient, resolveDataPath } from "@/server/whatsapp/client";
 import { toWhatsAppChatId } from "@/server/whatsapp/phone";
 
 const MAX_RECONNECT_DELAY_MS = 30_000;
+const MAX_PAIRING_CODES = 3;
 
 interface SessionContext {
   reconnectAttempts: number;
+  pairingCodes?: number;
   isInitialized: boolean;
   initializePromise?: Promise<void>;
   reconnectTimer?: NodeJS.Timeout;
@@ -134,12 +136,28 @@ class SessionManager {
       });
     });
 
-    // Pairing code (when PAIRING_PHONE_NUMBER is set): a new 8-character code about every 3 minutes
-    client.on("code", (code: string) => {
+    // Pairing code (when PAIRING_PHONE_NUMBER is set): whatsapp-web.js asks WhatsApp for a new
+    // 8-character code every 3 minutes for as long as the phone is not linked - forever. WhatsApp
+    // then blocks the number with "429 rate-overlimit". So stop after MAX_PAIRING_CODES codes;
+    // pressing Reconnect on /admin starts a fresh round.
+    client.on("code", async (code: string) => {
+      context.pairingCodes = (context.pairingCodes ?? 0) + 1;
+      const last = context.pairingCodes >= MAX_PAIRING_CODES;
       statusStore.upsertSession(sessionId, {
         status: "pairing",
         pairingCode: code,
+        lastError: last
+          ? `Last pairing code of this round (${MAX_PAIRING_CODES}). If it expires, wait and press Reconnect.`
+          : undefined,
       });
+      if (last) {
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          await client.pupPage?.evaluate(() => clearInterval((window as any).codeInterval));
+        } catch {
+          // ignore - the page may already be gone
+        }
+      }
     });
 
     client.on("authenticated", () => {
