@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 
-import { Location, MessageMedia, Poll } from "whatsapp-web.js";
+import { Location, MessageMedia, Poll, type Client } from "whatsapp-web.js";
 
 import { statusStore } from "@/server/store/statusStore";
 import { createWwebjsClient, resolveDataPath } from "@/server/whatsapp/client";
@@ -389,9 +389,31 @@ class SessionManager {
     });
   }
 
+  /**
+   * Look up the number's real WhatsApp ID before sending. Newer WhatsApp accounts are
+   * addressed by an internal ID (LID); sending to the plain "<number>@c.us" form can be
+   * accepted by WhatsApp Web and then silently never delivered (it does not even appear
+   * on the linked phone). getNumberId returns the right ID, or null if the number is not
+   * on WhatsApp, which we report as an error instead of a false "success".
+   */
+  private async resolveChatId(client: Client, to: string) {
+    const fallback = toWhatsAppChatId(to);
+    const digits = fallback.replace("@c.us", "");
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const lookup = (client as any).getNumberId;
+    if (typeof lookup !== "function") {
+      return fallback;
+    }
+    const numberId = await lookup.call(client, digits);
+    if (!numberId) {
+      throw new Error(`The number ${digits} is not on WhatsApp`);
+    }
+    return numberId._serialized as string;
+  }
+
   async sendText(sessionId: string, to: string, text: string) {
     const client = await this.ensureSession(sessionId);
-    const chatId = toWhatsAppChatId(to);
+    const chatId = await this.resolveChatId(client, to);
     return client.sendMessage(chatId, text);
   }
 
@@ -403,7 +425,7 @@ class SessionManager {
     description?: string,
   ) {
     const client = await this.ensureSession(sessionId);
-    const chatId = toWhatsAppChatId(to);
+    const chatId = await this.resolveChatId(client, to);
     const location = new Location(
       latitude,
       longitude,
@@ -420,7 +442,7 @@ class SessionManager {
     allowMultiple = false,
   ) {
     const client = await this.ensureSession(sessionId);
-    const chatId = toWhatsAppChatId(to);
+    const chatId = await this.resolveChatId(client, to);
     const poll = new Poll(pollName, options, {
       allowMultipleAnswers: allowMultiple,
       messageSecret: undefined,
@@ -430,7 +452,7 @@ class SessionManager {
 
   async sendContactCard(sessionId: string, to: string, contactId: string) {
     const client = await this.ensureSession(sessionId);
-    const toChatId = toWhatsAppChatId(to);
+    const toChatId = await this.resolveChatId(client, to);
     const normalizedContactId = this.normalizeContactId(contactId);
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -464,7 +486,7 @@ class SessionManager {
     filename?: string;
   }) {
     const client = await this.ensureSession(params.sessionId);
-    const chatId = toWhatsAppChatId(params.to);
+    const chatId = await this.resolveChatId(client, params.to);
 
     const media = await MessageMedia.fromUrl(params.mediaUrl, {
       unsafeMime: true,
